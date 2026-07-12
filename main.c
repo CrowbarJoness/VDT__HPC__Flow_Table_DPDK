@@ -55,13 +55,13 @@ static void generate_packets(struct rte_mempool *mbuf_pool) {
 			struct rte_ipv4_hdr *ip = (struct rte_ipv4_hdr*)rte_pktmbuf_append(mbuf, PKT_SIZE);
 			*ip = (struct rte_ipv4_hdr){
 				.next_proto_id = 17,
-				.src_addr = rte_cpu_to_be_32(RTE_IPV4(192, 168, 0, rand() % 8)),
-				.dst_addr = rte_cpu_to_be_32(RTE_IPV4(192, 168, 1, rand() % 8)),
+				.src_addr = rte_cpu_to_be_32(RTE_IPV4(192, 168, 0, rand() % 16)),
+				.dst_addr = rte_cpu_to_be_32(RTE_IPV4(192, 168, 1, rand() % 16)),
 			};
 			struct rte_udp_hdr *udp = (struct rte_udp_hdr*)(ip + 1);
 			*udp = (struct rte_udp_hdr){
-				.src_port = rte_cpu_to_be_16(rand() % 8),
-				.dst_port = rte_cpu_to_be_16(rand() % 8),
+				.src_port = rte_cpu_to_be_16(rand() % 16),
+				.dst_port = rte_cpu_to_be_16(rand() % 16),
 			};
 			rte_eth_tx_burst(0, 0, &mbuf, 1);
 			if (rte_get_timer_cycles() - start_time > 5 * rte_get_timer_hz()) running = false;
@@ -91,7 +91,7 @@ int main(int argc, char *argv[]) {
 	}
 	rte_eal_remote_launch(dispatcher_main, &(struct dispatcher_arg){rings, NB_WORKERS}, 1);
 	start_time = rte_get_timer_cycles();
-	generate_packets(mbuf_pool);
+	generate_packets(mbuf_pool); 
 	rte_eal_mp_wait_lcore();
 	printf("time: %f\n", (double)(rte_get_timer_cycles() - start_time) / rte_get_timer_hz());
 	int total_count = 0;
