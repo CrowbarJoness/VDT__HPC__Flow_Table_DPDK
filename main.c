@@ -2,65 +2,69 @@
 #include <rte_hash.h>
 #include <rte_hash_crc.h>
 
-struct dispatcher_args {struct rte_ring **rings; unsigned nb_workers;};
+#define NB_WORKERS 6
+#define FLOW_TABLE_SIZE 256
+
+uint64_t start_time;
+bool running = true;
+
+struct dispatcher_arg {struct rte_ring **rings; int nb_workers;};
 struct __attribute__((packed)) flow_key {uint32_t src_ip; uint32_t dst_ip; uint16_t src_port; uint16_t dst_port; uint8_t proto;};
 static int dispatcher_main(void *arg) {
-	struct dispatcher_args *args = arg;
-	struct rte_mbuf *bufs[1];
-	while(true) if (rte_eth_rx_burst(0, 0, bufs, 1)) {
-		struct rte_ipv4_hdr *ip = rte_pktmbuf_mtod(bufs[0], struct rte_ipv4_hdr*);
-		struct rte_udp_hdr *udp = (struct rte_udp_hdr*)(ip + 1);
-		struct flow_key key = {ip->src_addr, ip->dst_addr, udp->src_port, udp->dst_port, 17};
-		uint32_t hash = rte_hash_crc(&key, sizeof(key), 0);
-		if (rte_ring_enqueue(args->rings[hash % args->nb_workers], bufs[0])) rte_pktmbuf_free(bufs[0]);
-		printf("Packet hash %u\n", hash);
-	}
+	struct dispatcher_arg *dispatcher_arg = arg;
+	struct rte_mbuf *bufs[32];
+    while(running) {
+		int nb_rx = rte_eth_rx_burst(0, 0, bufs, 32);
+        for (int i = 0; i < nb_rx; i++) {
+            struct rte_ipv4_hdr *ip = rte_pktmbuf_mtod(bufs[i], struct rte_ipv4_hdr*);
+            struct rte_udp_hdr *udp = (struct rte_udp_hdr*)(ip + 1);
+            struct flow_key key = {ip->src_addr, ip->dst_addr, udp->src_port, udp->dst_port, 17};
+            uint32_t hash = rte_hash_crc(&key, sizeof(struct flow_key), 0);
+            if (rte_ring_enqueue(dispatcher_arg->rings[hash % dispatcher_arg->nb_workers], bufs[i])) rte_pktmbuf_free(bufs[i]);
+        }
+    }
 	return 0;
 }
 
-struct worker_args {struct rte_ring *ring; struct rte_hash *hash_table;};
-struct flow_stats {uint64_t packet_count; uint64_t byte_count;};
+int packet_count[NB_WORKERS] = {0};
+struct flow_stats {int packet_count; int byte_count;};
+struct worker_args {struct rte_ring *ring; struct rte_hash *hash_table; struct flow_stats *stats_array;};
 static int worker_main(void *arg) {
 	struct worker_args *args = arg;
 	struct rte_mbuf *bufs[1];
-	while(true) if (rte_ring_dequeue(args->ring, (void**)bufs) == 0) {
+	while(running) if (rte_ring_dequeue(args->ring, (void**)bufs) == 0) {
 		struct rte_ipv4_hdr *ip = rte_pktmbuf_mtod(bufs[0], struct rte_ipv4_hdr*);
 		struct rte_udp_hdr *udp = (struct rte_udp_hdr*)(ip + 1);
 		struct flow_key key = {ip->src_addr, ip->dst_addr, udp->src_port, udp->dst_port, 17};
-		struct flow_stats *stats = NULL;
-		if (rte_hash_lookup_data(args->hash_table, &key, (void**)&stats) < 0) {
-			stats = malloc(sizeof(struct flow_stats));
-			*stats = (struct flow_stats){0, 0};
-			rte_hash_add_key_data(args->hash_table, &key, stats);
-		}
+		int32_t idx = rte_hash_lookup(args->hash_table, &key);
+		if (idx < 0) idx = rte_hash_add_key(args->hash_table, &key);
+		struct flow_stats *stats = &args->stats_array[idx];
 		stats->packet_count++;
 		stats->byte_count += rte_pktmbuf_pkt_len(bufs[0]);
 		rte_pktmbuf_free(bufs[0]);
-		printf("Worker %d flow table size: %u\n", rte_lcore_id() - 2, rte_hash_count(args->hash_table));
+		packet_count[rte_lcore_id() - 2]++;
 	}
 	return 0;
 }
 
-#define RANDOM_IP_ADDR RTE_IPV4(rand() % 256, rand() % 256, rand() % 256, rand() % 256)
-const unsigned PKT_SIZE = sizeof(struct rte_ipv4_hdr) + sizeof(struct rte_udp_hdr);
+const size_t PKT_SIZE = sizeof(struct rte_ipv4_hdr) + sizeof(struct rte_udp_hdr);
 static void generate_packets(struct rte_mempool *mbuf_pool) {
-	struct rte_mbuf *bufs[1];
-	while (true) {
+	while (running) {
 		struct rte_mbuf *mbuf = rte_pktmbuf_alloc(mbuf_pool);
 		if (mbuf) {
-			bufs[0] = mbuf;
 			struct rte_ipv4_hdr *ip = (struct rte_ipv4_hdr*)rte_pktmbuf_append(mbuf, PKT_SIZE);
 			*ip = (struct rte_ipv4_hdr){
 				.next_proto_id = 17,
-				.src_addr = rte_cpu_to_be_32(RANDOM_IP_ADDR),
-				.dst_addr = rte_cpu_to_be_32(RANDOM_IP_ADDR),
+				.src_addr = rte_cpu_to_be_32(RTE_IPV4(192, 168, 0, rand() % 8)),
+				.dst_addr = rte_cpu_to_be_32(RTE_IPV4(192, 168, 1, rand() % 8)),
 			};
 			struct rte_udp_hdr *udp = (struct rte_udp_hdr*)(ip + 1);
 			*udp = (struct rte_udp_hdr){
-				.src_port = rte_cpu_to_be_16(rand() % 65536),
-				.dst_port = rte_cpu_to_be_16(rand() % 65536),
+				.src_port = rte_cpu_to_be_16(rand() % 8),
+				.dst_port = rte_cpu_to_be_16(rand() % 8),
 			};
-			rte_eth_tx_burst(0, 0, bufs, 1);
+			rte_eth_tx_burst(0, 0, &mbuf, 1);
+			if (rte_get_timer_cycles() - start_time > 5 * rte_get_timer_hz()) running = false;
 		}
 	}
 }
@@ -70,23 +74,28 @@ int main(int argc, char *argv[]) {
 	struct rte_mempool *mbuf_pool = rte_pktmbuf_pool_create("", 1023, 0, 0, RTE_MBUF_DEFAULT_BUF_SIZE, SOCKET_ID_ANY);
 	rte_eth_dev_configure(0, 1, 1, &(struct rte_eth_conf){});
 	rte_eth_dev_start(0);
-	unsigned nb_workers = rte_lcore_count() - 2;
-	struct rte_ring *rings[nb_workers];
-	struct worker_args args[nb_workers];
-	for (int i = 0; i < nb_workers; i++) {
-		rings[i] = rte_ring_create((char[]){i}, 2, SOCKET_ID_ANY, RING_F_SP_ENQ | RING_F_SC_DEQ);
+	struct rte_ring *rings[NB_WORKERS];
+	struct worker_args args[NB_WORKERS];
+	for (int i = 0; i < NB_WORKERS; i++) {
+		rings[i] = rte_ring_create((char[]){i}, 1024, SOCKET_ID_ANY, RING_F_SP_ENQ | RING_F_SC_DEQ);
 		struct rte_hash_parameters hash_params = {
 			.name = (char[]){i},
-			.entries = 1024,
+			.entries = FLOW_TABLE_SIZE,
 			.key_len = sizeof(struct flow_key),
-			.socket_id = SOCKET_ID_ANY,
 			.hash_func = rte_hash_crc,
 		};
 		struct rte_hash *hash_table = rte_hash_create(&hash_params);
-		args[i] = (struct worker_args){rings[i], hash_table};
+		struct flow_stats *stats_array = calloc(FLOW_TABLE_SIZE, sizeof(struct flow_stats));
+		args[i] = (struct worker_args){rings[i], hash_table, stats_array};
 		rte_eal_remote_launch(worker_main, &args[i], i + 2);
 	}
-	rte_eal_remote_launch(dispatcher_main, &(struct dispatcher_args){rings, nb_workers}, 1);
+	rte_eal_remote_launch(dispatcher_main, &(struct dispatcher_arg){rings, NB_WORKERS}, 1);
+	start_time = rte_get_timer_cycles();
 	generate_packets(mbuf_pool);
+	rte_eal_mp_wait_lcore();
+	printf("time: %f\n", (double)(rte_get_timer_cycles() - start_time) / rte_get_timer_hz());
+	int total_count = 0;
+	for (int i = 0; i < NB_WORKERS; i++) total_count += packet_count[i];
+	printf("total_count: %d\n", total_count);
 	return 0;
 }
