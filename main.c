@@ -4,10 +4,10 @@
 
 #define NB_WORKERS 2
 #define FLOW_TABLE_SIZE 1024
+#define RANDOM_RANGE 4
 #define POOL_SIZE 8191
 #define RING_SIZE 128
 #define BURST_SIZE 32
-#define WORKER_BULK_SIZE 32
 
 uint64_t start_time;
 bool running = true;
@@ -15,6 +15,7 @@ uint64_t TIMER_HZ;
 
 struct dispatcher_arg {struct rte_ring **rings; int nb_workers;};
 struct __attribute__((packed)) flow_key {uint32_t src_ip; uint32_t dst_ip; uint16_t src_port; uint16_t dst_port; uint8_t proto;};
+const size_t FLOW_KEY_SIZE = sizeof(struct flow_key);
 static int dispatcher_main(void *arg) {
 	struct dispatcher_arg *dispatcher_arg = arg;
 	struct rte_mbuf *bufs[BURST_SIZE];
@@ -24,7 +25,7 @@ static int dispatcher_main(void *arg) {
             struct rte_ipv4_hdr *ip = rte_pktmbuf_mtod(bufs[i], struct rte_ipv4_hdr*);
             struct rte_udp_hdr *udp = (struct rte_udp_hdr*)(ip + 1);
             struct flow_key key = {ip->src_addr, ip->dst_addr, udp->src_port, udp->dst_port, 17};
-            uint32_t hash = rte_hash_crc(&key, sizeof(struct flow_key), 0);
+            uint32_t hash = rte_hash_crc(&key, FLOW_KEY_SIZE, 0);
             if (rte_ring_enqueue(dispatcher_arg->rings[hash % dispatcher_arg->nb_workers], bufs[i])) rte_pktmbuf_free(bufs[i]);
         }
     }
@@ -36,9 +37,9 @@ struct flow_stats {int packet_count; int byte_count;};
 struct worker_args {struct rte_ring *ring; struct rte_hash *hash_table; struct flow_stats *stats_array;};
 static int worker_main(void *arg) {
 	struct worker_args *args = arg;
-	struct rte_mbuf *bufs[WORKER_BULK_SIZE];
+	struct rte_mbuf *bufs[BURST_SIZE];
 	while(running) {
-		int nb_dequeued = rte_ring_dequeue_bulk(args->ring, (void**)bufs, WORKER_BULK_SIZE, NULL);
+		int nb_dequeued = rte_ring_dequeue_bulk(args->ring, (void**)bufs, BURST_SIZE, NULL);
 		for (int i = 0; i < nb_dequeued; i++) {
 			struct rte_ipv4_hdr *ip = rte_pktmbuf_mtod(bufs[i], struct rte_ipv4_hdr*);
 			struct rte_udp_hdr *udp = (struct rte_udp_hdr*)(ip + 1);
@@ -64,18 +65,18 @@ static void generate_packets(struct rte_mempool *mbuf_pool) {
 				struct rte_ipv4_hdr *ip = (struct rte_ipv4_hdr*)rte_pktmbuf_append(bufs[i], PKT_SIZE);
 				*ip = (struct rte_ipv4_hdr){
 					.next_proto_id = 17,
-					.src_addr = rte_cpu_to_be_32(RTE_IPV4(192, 168, 0, rand() % 4)),
-					.dst_addr = rte_cpu_to_be_32(RTE_IPV4(192, 168, 1, rand() % 4)),
+					.src_addr = rte_cpu_to_be_32(RTE_IPV4(192, 168, 0, rand() % RANDOM_RANGE)),
+					.dst_addr = rte_cpu_to_be_32(RTE_IPV4(192, 168, 1, rand() % RANDOM_RANGE)),
 				};
 				struct rte_udp_hdr *udp = (struct rte_udp_hdr*)(ip + 1);
 				*udp = (struct rte_udp_hdr){
-					.src_port = rte_cpu_to_be_16(rand() % 4),
-					.dst_port = rte_cpu_to_be_16(rand() % 4),
+					.src_port = rte_cpu_to_be_16(rand() % RANDOM_RANGE),
+					.dst_port = rte_cpu_to_be_16(rand() % RANDOM_RANGE),
 				};
 			}
 			rte_eth_tx_burst(0, 0, bufs, BURST_SIZE);
-			if (rte_get_timer_cycles() - start_time > 5 * TIMER_HZ) running = false;
 		}
+		if (rte_get_timer_cycles() - start_time > 5 * TIMER_HZ) running = false;
 	}
 }
 
@@ -91,7 +92,7 @@ int main(int argc, char *argv[]) {
 		struct rte_hash_parameters hash_params = {
 			.name = (char[]){i},
 			.entries = FLOW_TABLE_SIZE,
-			.key_len = sizeof(struct flow_key),
+			.key_len = FLOW_KEY_SIZE,
 			.hash_func = rte_hash_crc,
 		};
 		struct rte_hash *hash_table = rte_hash_create(&hash_params);
